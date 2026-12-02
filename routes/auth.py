@@ -2,6 +2,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import logging
+import secrets
 import smtplib
 
 from fastapi import APIRouter, HTTPException, Depends
@@ -10,7 +11,8 @@ from database import db
 from schemas.user import (
     ForgotPassword,
     ResetPassword,
-    ResetPasswordWithCode,
+    ResetPasswordAfterCode,
+    VerifyResetPasswordCode,
     UserLogin,
     UserRegister,
 )
@@ -131,6 +133,12 @@ async def forgot_password(request: Request, data: ForgotPassword):
                     "reset_code_expires_at": expires_at,
                     "reset_code_attempts": 0,
                 },
+                "$unset": {
+                    "reset_session_hash": "",
+                    "reset_session_expires_at": "",
+                    "reset_token_hash": "",
+                    "reset_token_expires_at": "",
+                },
             },
         )
 
@@ -165,11 +173,11 @@ async def forgot_password(request: Request, data: ForgotPassword):
         )
     }
 
-@router.post("/reset-password-code")
+@router.post("/verify-reset-code")
 @limiter.limit("10/minute")
-async def reset_password_with_code(
+async def verify_reset_password_code(
     request: Request,
-    data: ResetPasswordWithCode,
+    data: VerifyResetPasswordCode,
 ):
     if not SECRET_KEY:
         logger.error("Password reset code signing is not configured.")
@@ -235,6 +243,10 @@ async def reset_password_with_code(
             detail="Code invalide ou expiré. Demande un nouveau code.",
         )
 
+    verification_token = secrets.token_urlsafe(32)
+    verification_hash = sha256(
+        verification_token.encode("utf-8")
+    ).hexdigest()
     result = await db.users.update_one(
         {
             "_id": user["_id"],
@@ -243,7 +255,10 @@ async def reset_password_with_code(
             "reset_code_attempts": {"$lt": 5},
         },
         {
-            "$set": {"password": hash_password(data.new_password)},
+            "$set": {
+                "reset_session_hash": verification_hash,
+                "reset_session_expires_at": now + timedelta(minutes=15),
+            },
             "$unset": {
                 "reset_code_hash": "",
                 "reset_code_expires_at": "",
@@ -257,6 +272,41 @@ async def reset_password_with_code(
         raise HTTPException(
             status_code=400,
             detail="Code invalide ou expiré. Demande un nouveau code.",
+        )
+
+    return {
+        "verification_token": verification_token,
+        "expires_in": 15 * 60,
+    }
+
+@router.post("/reset-password-verified")
+@limiter.limit("10/minute")
+async def reset_password_after_code(
+    request: Request,
+    data: ResetPasswordAfterCode,
+):
+    verification_hash = sha256(
+        data.verification_token.encode("utf-8")
+    ).hexdigest()
+    result = await db.users.update_one(
+        {
+            "reset_session_hash": verification_hash,
+            "reset_session_expires_at": {
+                "$gt": datetime.now(timezone.utc)
+            },
+        },
+        {
+            "$set": {"password": hash_password(data.new_password)},
+            "$unset": {
+                "reset_session_hash": "",
+                "reset_session_expires_at": "",
+            },
+        },
+    )
+    if result.matched_count == 0:
+        raise HTTPException(
+            status_code=400,
+            detail="La vérification a expiré. Demande un nouveau code.",
         )
 
     return {"message": "Mot de passe réinitialisé avec succès."}
@@ -278,6 +328,8 @@ async def reset_password(request: Request, data: ResetPassword):
                 "reset_code_hash": "",
                 "reset_code_expires_at": "",
                 "reset_code_attempts": "",
+                "reset_session_hash": "",
+                "reset_session_expires_at": "",
             },
         },
     )

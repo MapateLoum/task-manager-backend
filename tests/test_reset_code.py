@@ -7,7 +7,7 @@ from auth.reset_code import (
     hash_reset_code,
     verify_reset_code,
 )
-from schemas.user import ResetPasswordWithCode
+from schemas.user import ResetPasswordAfterCode, VerifyResetPasswordCode
 
 
 class ResetCodeTests(unittest.TestCase):
@@ -44,13 +44,25 @@ class ResetCodeTests(unittest.TestCase):
         valid = {
             "email": "user@example.com",
             "code": "003814",
-            "new_password": "StrongPass1!",
         }
-        self.assertEqual(ResetPasswordWithCode(**valid).code, "003814")
+        self.assertEqual(VerifyResetPasswordCode(**valid).code, "003814")
 
         invalid = {**valid, "code": "3814"}
         with self.assertRaises(ValidationError):
-            ResetPasswordWithCode(**invalid)
+            VerifyResetPasswordCode(**invalid)
+
+    def test_password_change_requires_verification_token(self):
+        reset = ResetPasswordAfterCode(
+            verification_token="x" * 43,
+            new_password="StrongPass1!",
+        )
+        self.assertEqual(len(reset.verification_token), 43)
+
+        with self.assertRaises(ValidationError):
+            ResetPasswordAfterCode(
+                verification_token="too-short",
+                new_password="StrongPass1!",
+            )
 
 
 if __name__ == "__main__":
