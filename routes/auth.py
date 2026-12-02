@@ -100,7 +100,11 @@ async def forgot_password(request: Request, data: ForgotPassword):
     try:
         settings = get_smtp_settings()
     except ValueError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        logger.error("Password reset email configuration is invalid: %s", exc)
+        raise HTTPException(
+            status_code=503,
+            detail="La réinitialisation par email n'est pas configurée.",
+        ) from exc
 
     email = str(data.email)
     user = await db.users.find_one({"email": email})

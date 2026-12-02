@@ -5,6 +5,9 @@ import smtplib
 import ssl
 
 
+DEFAULT_FRONTEND_URL = "https://task-manager-frontend-drab-six.vercel.app"
+
+
 @dataclass(frozen=True)
 class SMTPSettings:
     host: str
@@ -21,7 +24,6 @@ def get_smtp_settings() -> SMTPSettings:
         "SMTP_USERNAME": os.getenv("SMTP_USERNAME"),
         "SMTP_PASSWORD": os.getenv("SMTP_PASSWORD"),
         "SMTP_FROM": os.getenv("SMTP_FROM"),
-        "FRONTEND_URL": os.getenv("FRONTEND_URL"),
     }
     missing = [name for name, value in required.items() if not value]
     if missing:
@@ -38,7 +40,9 @@ def get_smtp_settings() -> SMTPSettings:
     if not 1 <= port <= 65535:
         raise ValueError("SMTP_PORT doit être compris entre 1 et 65535.")
 
-    frontend_url = required["FRONTEND_URL"].rstrip("/")
+    frontend_url = (
+        os.getenv("FRONTEND_URL") or DEFAULT_FRONTEND_URL
+    ).rstrip("/")
     if not frontend_url.startswith(("https://", "http://")):
         raise ValueError("FRONTEND_URL doit être une URL HTTP ou HTTPS.")
 
