@@ -16,7 +16,7 @@ from schemas.user import (
     UserRegister,
 )
 from auth.hash import hash_password, verify_password
-from auth.email import get_smtp_settings, send_password_reset_email
+from auth.email import get_email_settings, send_password_reset_email
 from auth.jwt import create_access_token, verify_token
 from bson import ObjectId
 from slowapi import Limiter
@@ -98,7 +98,7 @@ async def login(request: Request, user: UserLogin):
 @limiter.limit("3/hour")
 async def forgot_password(request: Request, data: ForgotPassword):
     try:
-        settings = get_smtp_settings()
+        settings = get_email_settings()
     except ValueError as exc:
         logger.error("Password reset email configuration is invalid: %s", exc)
         raise HTTPException(
