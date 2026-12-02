@@ -1,8 +1,22 @@
+import asyncio
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+import logging
+import secrets
+import smtplib
+from urllib.parse import urlencode
+
 from fastapi import APIRouter, HTTPException, Depends
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from database import db
-from schemas.user import UserRegister, UserLogin
+from schemas.user import (
+    ForgotPassword,
+    ResetPassword,
+    UserLogin,
+    UserRegister,
+)
 from auth.hash import hash_password, verify_password
+from auth.email import get_smtp_settings, send_password_reset_email
 from auth.jwt import create_access_token, verify_token
 from bson import ObjectId
 from slowapi import Limiter
@@ -11,6 +25,7 @@ from fastapi import Request
 from pydantic import BaseModel, field_validator
 from typing import Optional
 
+logger = logging.getLogger(__name__)
 limiter = Limiter(key_func=get_remote_address)
 router = APIRouter(prefix="/auth", tags=["Auth"])
 security = HTTPBearer()
@@ -78,6 +93,89 @@ async def login(request: Request, user: UserLogin):
         raise HTTPException(status_code=401, detail="Email ou mot de passe incorrect")
     token = create_access_token({"sub": str(db_user["_id"]), "email": db_user["email"]})
     return {"access_token": token, "token_type": "bearer"}
+
+@router.post("/forgot-password")
+@limiter.limit("3/hour")
+async def forgot_password(request: Request, data: ForgotPassword):
+    try:
+        settings = get_smtp_settings()
+    except ValueError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    email = str(data.email)
+    user = await db.users.find_one({"email": email})
+    if user:
+        token = secrets.token_urlsafe(32)
+        token_hash = sha256(token.encode("utf-8")).hexdigest()
+        expires_at = datetime.now(timezone.utc) + timedelta(minutes=30)
+        await db.users.update_one(
+            {"_id": user["_id"]},
+            {
+                "$set": {
+                    "reset_token_hash": token_hash,
+                    "reset_token_expires_at": expires_at,
+                }
+            },
+        )
+
+        reset_url = (
+            f"{settings.frontend_url}/reset-password?"
+            f"{urlencode({'token': token})}"
+        )
+        try:
+            await asyncio.to_thread(
+                send_password_reset_email,
+                email,
+                reset_url,
+                settings,
+            )
+        except (smtplib.SMTPException, OSError) as exc:
+            logger.exception("Password reset email delivery failed")
+            await db.users.update_one(
+                {"_id": user["_id"], "reset_token_hash": token_hash},
+                {
+                    "$unset": {
+                        "reset_token_hash": "",
+                        "reset_token_expires_at": "",
+                    }
+                },
+            )
+            raise HTTPException(
+                status_code=503,
+                detail="Impossible d'envoyer l'email de réinitialisation.",
+            ) from exc
+
+    return {
+        "message": (
+            "Si un compte est associé à cette adresse, "
+            "un lien de réinitialisation va être envoyé."
+        )
+    }
+
+@router.post("/reset-password")
+@limiter.limit("10/minute")
+async def reset_password(request: Request, data: ResetPassword):
+    token_hash = sha256(data.token.encode("utf-8")).hexdigest()
+    result = await db.users.update_one(
+        {
+            "reset_token_hash": token_hash,
+            "reset_token_expires_at": {"$gt": datetime.now(timezone.utc)},
+        },
+        {
+            "$set": {"password": hash_password(data.new_password)},
+            "$unset": {
+                "reset_token_hash": "",
+                "reset_token_expires_at": "",
+            },
+        },
+    )
+    if result.matched_count == 0:
+        raise HTTPException(
+            status_code=400,
+            detail="Lien invalide ou expiré. Demande un nouveau lien.",
+        )
+
+    return {"message": "Mot de passe réinitialisé avec succès."}
 
 @router.get("/me")
 async def get_me(current_user: dict = Depends(get_current_user)):

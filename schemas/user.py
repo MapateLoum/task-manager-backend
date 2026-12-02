@@ -1,5 +1,22 @@
-from pydantic import BaseModel, EmailStr, field_validator
+from pydantic import BaseModel, EmailStr, Field, field_validator
 import re
+
+
+def validate_password(password: str) -> str:
+    if len(password) < 8:
+        raise ValueError("Le mot de passe doit avoir au moins 8 caractères")
+    if len(password) > 100:
+        raise ValueError("Le mot de passe est trop long")
+    if not re.search(r"[A-Z]", password):
+        raise ValueError("Le mot de passe doit contenir au moins une majuscule")
+    if not re.search(r"[0-9]", password):
+        raise ValueError("Le mot de passe doit contenir au moins un chiffre")
+    if not re.search(r"[!@#$%^&*(),.?\":{}|<>]", password):
+        raise ValueError(
+            "Le mot de passe doit contenir au moins un caractère spécial"
+        )
+    return password
+
 
 class UserRegister(BaseModel):
     nom: str
@@ -16,21 +33,22 @@ class UserRegister(BaseModel):
 
     @field_validator("password")
     def password_valide(cls, v):
-        if len(v) < 8:
-            raise ValueError("Le mot de passe doit avoir au moins 8 caractères")
-        if len(v) > 100:
-            raise ValueError("Le mot de passe est trop long")
-        if not re.search(r"[A-Z]", v):
-            raise ValueError("Le mot de passe doit contenir au moins une majuscule")
-        if not re.search(r"[0-9]", v):
-            raise ValueError("Le mot de passe doit contenir au moins un chiffre")
-        if not re.search(r"[!@#$%^&*(),.?\":{}|<>]", v):
-            raise ValueError("Le mot de passe doit contenir au moins un caractère spécial")
-        return v
+        return validate_password(v)
 
 class UserLogin(BaseModel):
     email: EmailStr
     password: str
+
+class ForgotPassword(BaseModel):
+    email: EmailStr
+
+class ResetPassword(BaseModel):
+    token: str = Field(min_length=32, max_length=256)
+    new_password: str
+
+    @field_validator("new_password")
+    def password_valide(cls, v):
+        return validate_password(v)
 
 class UserResponse(BaseModel):
     id: str
