@@ -44,9 +44,9 @@ class BrevoEmailTests(unittest.TestCase):
         response.__enter__.return_value = response
         urlopen.return_value = response
         settings = get_email_settings()
-        reset_url = "https://example.com/reset-password?token=test-token"
+        reset_code = "003814"
 
-        send_password_reset_email("user@example.com", reset_url, settings)
+        send_password_reset_email("user@example.com", reset_code, settings)
 
         request = urlopen.call_args.args[0]
         payload = json.loads(request.data)
@@ -61,7 +61,10 @@ class BrevoEmailTests(unittest.TestCase):
             "email": "sender@example.com",
         })
         self.assertEqual(payload["to"], [{"email": "user@example.com"}])
-        self.assertIn(reset_url, payload["textContent"])
+        self.assertIn(reset_code, payload["textContent"])
+        self.assertIn(reset_code, payload["htmlContent"])
+        self.assertIn("1 heure", payload["htmlContent"])
+        self.assertNotIn("/reset-password?", payload["htmlContent"])
         urlopen.assert_called_once_with(request, timeout=20)
 
     @patch.dict(
@@ -82,7 +85,7 @@ class BrevoEmailTests(unittest.TestCase):
         with self.assertRaisesRegex(EmailDeliveryError, "HTTP 401") as error:
             send_password_reset_email(
                 "user@example.com",
-                "https://example.com/reset-password?token=test-token",
+                "003814",
                 settings,
             )
 

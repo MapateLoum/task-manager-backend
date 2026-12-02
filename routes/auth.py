@@ -2,9 +2,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import logging
-import secrets
 import smtplib
-from urllib.parse import urlencode
 
 from fastapi import APIRouter, HTTPException, Depends
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
@@ -12,12 +10,18 @@ from database import db
 from schemas.user import (
     ForgotPassword,
     ResetPassword,
+    ResetPasswordWithCode,
     UserLogin,
     UserRegister,
 )
 from auth.hash import hash_password, verify_password
 from auth.email import get_email_settings, send_password_reset_email
-from auth.jwt import create_access_token, verify_token
+from auth.jwt import SECRET_KEY, create_access_token, verify_token
+from auth.reset_code import (
+    generate_reset_code,
+    hash_reset_code,
+    verify_reset_code,
+)
 from bson import ObjectId
 from slowapi import Limiter
 from slowapi.util import get_remote_address
@@ -106,41 +110,46 @@ async def forgot_password(request: Request, data: ForgotPassword):
             detail="La réinitialisation par email n'est pas configurée.",
         ) from exc
 
+    if not SECRET_KEY:
+        logger.error("Password reset code signing is not configured.")
+        raise HTTPException(
+            status_code=503,
+            detail="La réinitialisation par email n'est pas configurée.",
+        )
+
     email = str(data.email)
     user = await db.users.find_one({"email": email})
     if user:
-        token = secrets.token_urlsafe(32)
-        token_hash = sha256(token.encode("utf-8")).hexdigest()
-        expires_at = datetime.now(timezone.utc) + timedelta(minutes=30)
+        code = generate_reset_code()
+        code_hash = hash_reset_code(email, code, SECRET_KEY)
+        expires_at = datetime.now(timezone.utc) + timedelta(hours=1)
         await db.users.update_one(
             {"_id": user["_id"]},
             {
                 "$set": {
-                    "reset_token_hash": token_hash,
-                    "reset_token_expires_at": expires_at,
-                }
+                    "reset_code_hash": code_hash,
+                    "reset_code_expires_at": expires_at,
+                    "reset_code_attempts": 0,
+                },
             },
         )
 
-        reset_url = (
-            f"{settings.frontend_url}/reset-password?"
-            f"{urlencode({'token': token})}"
-        )
         try:
             await asyncio.to_thread(
                 send_password_reset_email,
                 email,
-                reset_url,
+                code,
                 settings,
             )
         except (smtplib.SMTPException, OSError) as exc:
             logger.exception("Password reset email delivery failed")
             await db.users.update_one(
-                {"_id": user["_id"], "reset_token_hash": token_hash},
+                {"_id": user["_id"], "reset_code_hash": code_hash},
                 {
                     "$unset": {
-                        "reset_token_hash": "",
-                        "reset_token_expires_at": "",
+                        "reset_code_hash": "",
+                        "reset_code_expires_at": "",
+                        "reset_code_attempts": "",
                     }
                 },
             )
@@ -152,9 +161,105 @@ async def forgot_password(request: Request, data: ForgotPassword):
     return {
         "message": (
             "Si un compte est associé à cette adresse, "
-            "un lien de réinitialisation va être envoyé."
+            "un code de réinitialisation va être envoyé."
         )
     }
+
+@router.post("/reset-password-code")
+@limiter.limit("10/minute")
+async def reset_password_with_code(
+    request: Request,
+    data: ResetPasswordWithCode,
+):
+    if not SECRET_KEY:
+        logger.error("Password reset code signing is not configured.")
+        raise HTTPException(
+            status_code=503,
+            detail="La réinitialisation par email n'est pas configurée.",
+        )
+
+    email = str(data.email)
+    now = datetime.now(timezone.utc)
+    user = await db.users.find_one(
+        {
+            "email": email,
+            "reset_code_expires_at": {"$gt": now},
+            "reset_code_attempts": {"$lt": 5},
+        }
+    )
+    if not user:
+        raise HTTPException(
+            status_code=400,
+            detail="Code invalide ou expiré. Demande un nouveau code.",
+        )
+
+    stored_hash = user.get("reset_code_hash")
+    if not stored_hash:
+        raise HTTPException(
+            status_code=400,
+            detail="Code invalide ou expiré. Demande un nouveau code.",
+        )
+
+    code_is_valid = verify_reset_code(
+        email,
+        data.code,
+        SECRET_KEY,
+        stored_hash,
+    )
+
+    if not code_is_valid:
+        await db.users.update_one(
+            {
+                "_id": user["_id"],
+                "reset_code_hash": stored_hash,
+                "reset_code_expires_at": {"$gt": now},
+                "reset_code_attempts": {"$lt": 5},
+            },
+            {"$inc": {"reset_code_attempts": 1}},
+        )
+        await db.users.update_one(
+            {
+                "_id": user["_id"],
+                "reset_code_attempts": {"$gte": 5},
+            },
+            {
+                "$unset": {
+                    "reset_code_hash": "",
+                    "reset_code_expires_at": "",
+                    "reset_code_attempts": "",
+                }
+            },
+        )
+        raise HTTPException(
+            status_code=400,
+            detail="Code invalide ou expiré. Demande un nouveau code.",
+        )
+
+    result = await db.users.update_one(
+        {
+            "_id": user["_id"],
+            "reset_code_hash": stored_hash,
+            "reset_code_expires_at": {"$gt": now},
+            "reset_code_attempts": {"$lt": 5},
+        },
+        {
+            "$set": {"password": hash_password(data.new_password)},
+            "$unset": {
+                "reset_code_hash": "",
+                "reset_code_expires_at": "",
+                "reset_code_attempts": "",
+                "reset_token_hash": "",
+                "reset_token_expires_at": "",
+            },
+        },
+    )
+    if result.matched_count == 0:
+        raise HTTPException(
+            status_code=400,
+            detail="Code invalide ou expiré. Demande un nouveau code.",
+        )
+
+    return {"message": "Mot de passe réinitialisé avec succès."}
 
 @router.post("/reset-password")
 @limiter.limit("10/minute")
@@ -170,13 +275,16 @@ async def reset_password(request: Request, data: ResetPassword):
             "$unset": {
                 "reset_token_hash": "",
                 "reset_token_expires_at": "",
+                "reset_code_hash": "",
+                "reset_code_expires_at": "",
+                "reset_code_attempts": "",
             },
         },
     )
     if result.matched_count == 0:
         raise HTTPException(
             status_code=400,
-            detail="Lien invalide ou expiré. Demande un nouveau lien.",
+            detail="Lien invalide ou expiré. Demande un nouveau code.",
         )
 
     return {"message": "Mot de passe réinitialisé avec succès."}

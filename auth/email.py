@@ -9,14 +9,12 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 
-DEFAULT_FRONTEND_URL = "https://task-manager-frontend-drab-six.vercel.app"
 BREVO_API_URL = "https://api.brevo.com/v3/smtp/email"
 
 
 @dataclass(frozen=True)
 class EmailSettings:
     sender: str
-    frontend_url: str
     brevo_api_key: str | None = None
     smtp_host: str | None = None
     smtp_port: int = 587
@@ -33,19 +31,12 @@ def get_email_settings() -> EmailSettings:
     if not sender:
         raise ValueError("SMTP_FROM est requis.")
 
-    frontend_url = (
-        os.getenv("FRONTEND_URL") or DEFAULT_FRONTEND_URL
-    ).rstrip("/")
-    if not frontend_url.startswith(("https://", "http://")):
-        raise ValueError("FRONTEND_URL doit être une URL HTTP ou HTTPS.")
-
     brevo_api_key = os.getenv("BREVO_API_KEY")
     if brevo_api_key:
         if not parseaddr(sender)[1]:
             raise ValueError("SMTP_FROM doit contenir une adresse email valide.")
         return EmailSettings(
             sender=sender,
-            frontend_url=frontend_url,
             brevo_api_key=brevo_api_key,
         )
 
@@ -71,7 +62,6 @@ def get_email_settings() -> EmailSettings:
 
     return EmailSettings(
         sender=sender,
-        frontend_url=frontend_url,
         smtp_host=required["SMTP_HOST"],
         smtp_port=port,
         smtp_username=required["SMTP_USERNAME"],
@@ -81,25 +71,89 @@ def get_email_settings() -> EmailSettings:
 
 def send_password_reset_email(
     recipient: str,
-    reset_url: str,
+    reset_code: str,
     settings: EmailSettings,
 ) -> None:
-    body = (
-        "Tu as demandé à réinitialiser ton mot de passe Task Manager.\n\n"
-        f"Ouvre ce lien dans les 30 prochaines minutes :\n{reset_url}\n\n"
-        "Si tu n'es pas à l'origine de cette demande, ignore cet email."
-    )
+    text_content, html_content = _password_reset_content(reset_code)
 
     if settings.brevo_api_key:
-        _send_with_brevo_api(recipient, body, settings)
+        _send_with_brevo_api(
+            recipient,
+            text_content,
+            html_content,
+            settings,
+        )
         return
 
-    _send_with_smtp(recipient, body, settings)
+    _send_with_smtp(recipient, text_content, html_content, settings)
+
+
+def _password_reset_content(reset_code: str) -> tuple[str, str]:
+    text_content = (
+        "Tu as demandé à réinitialiser ton mot de passe Task Manager.\n\n"
+        f"Ton code de vérification est : {reset_code}\n\n"
+        "Ce code expire dans 1 heure et ne peut être utilisé qu'une seule fois. "
+        "Ne le partage avec personne.\n\n"
+        "Si tu n'es pas à l'origine de cette demande, ignore cet email."
+    )
+    html_content = f"""\
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Code de réinitialisation Task Manager</title>
+  </head>
+  <body style="margin:0;background:#f3f4f8;font-family:Arial,Helvetica,sans-serif;color:#172033;">
+    <div style="display:none;max-height:0;overflow:hidden;opacity:0;">
+      Voici ton code de sécurité Task Manager, valable pendant une heure.
+    </div>
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f3f4f8;padding:32px 12px;">
+      <tr>
+        <td align="center">
+          <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:560px;background:#ffffff;border:1px solid #e8eaf1;border-radius:20px;overflow:hidden;">
+            <tr>
+              <td style="padding:28px 36px;background:#6324dc;background-image:linear-gradient(120deg,#7c3aed,#4f46e5);color:#ffffff;">
+                <p style="margin:0;font-size:13px;font-weight:700;letter-spacing:1.5px;text-transform:uppercase;">Task Manager</p>
+                <h1 style="margin:18px 0 0;font-size:25px;line-height:1.25;">Réinitialisation du mot de passe</h1>
+              </td>
+            </tr>
+            <tr>
+              <td style="padding:34px 36px 30px;">
+                <p style="margin:0 0 14px;font-size:16px;line-height:1.6;">Bonjour,</p>
+                <p style="margin:0 0 24px;font-size:15px;line-height:1.7;color:#4b5565;">
+                  Tu as demandé à modifier le mot de passe de ton compte. Saisis ce code sur la page où tu as demandé la réinitialisation :
+                </p>
+                <div style="padding:20px 12px;border:1px solid #e5ddff;border-radius:14px;background:#f7f4ff;text-align:center;">
+                  <span style="font-size:34px;font-weight:700;letter-spacing:10px;color:#5b21b6;">{reset_code}</span>
+                </div>
+                <p style="margin:22px 0 0;font-size:14px;line-height:1.7;color:#4b5565;">
+                  Ce code expire dans <strong>1 heure</strong> et ne fonctionne qu'une fois. Pour ta sécurité, ne le communique à personne.
+                </p>
+                <p style="margin:20px 0 0;font-size:13px;line-height:1.6;color:#6b7280;">
+                  Si tu n'es pas à l'origine de cette demande, tu peux ignorer cet email. Ton mot de passe ne changera pas sans ce code.
+                </p>
+              </td>
+            </tr>
+            <tr>
+              <td style="padding:18px 36px;border-top:1px solid #edf0f5;font-size:12px;line-height:1.6;color:#8991a1;">
+                Message automatique de Task Manager · Merci de ne pas répondre à cet email.
+              </td>
+            </tr>
+          </table>
+        </td>
+      </tr>
+    </table>
+  </body>
+</html>
+"""
+    return text_content, html_content
 
 
 def _send_with_brevo_api(
     recipient: str,
-    body: str,
+    text_content: str,
+    html_content: str,
     settings: EmailSettings,
 ) -> None:
     sender_name, sender_email = parseaddr(settings.sender)
@@ -111,7 +165,8 @@ def _send_with_brevo_api(
         "sender": sender,
         "to": [{"email": recipient}],
         "subject": "Réinitialisation de ton mot de passe",
-        "textContent": body,
+        "textContent": text_content,
+        "htmlContent": html_content,
     }
     request = Request(
         BREVO_API_URL,
@@ -144,7 +199,8 @@ def _send_with_brevo_api(
 
 def _send_with_smtp(
     recipient: str,
-    body: str,
+    text_content: str,
+    html_content: str,
     settings: EmailSettings,
 ) -> None:
     if not all(
@@ -160,7 +216,8 @@ def _send_with_smtp(
     message["Subject"] = "Réinitialisation de ton mot de passe"
     message["From"] = settings.sender
     message["To"] = recipient
-    message.set_content(body)
+    message.set_content(text_content)
+    message.add_alternative(html_content, subtype="html")
 
     tls_context = ssl.create_default_context()
     if settings.smtp_port == 465:

@@ -50,6 +50,15 @@ class ResetPassword(BaseModel):
     def password_valide(cls, v):
         return validate_password(v)
 
+class ResetPasswordWithCode(BaseModel):
+    email: EmailStr
+    code: str = Field(pattern=r"^\d{6}$")
+    new_password: str
+
+    @field_validator("new_password")
+    def password_valide(cls, v):
+        return validate_password(v)
+
 class UserResponse(BaseModel):
     id: str
     nom: str
